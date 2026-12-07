@@ -1186,6 +1186,54 @@ describe('IOB', function() {
         iobNowWithSuspend.iob.should.equal(iobNowWithoutSuspend.iob);
     });
 
+    // the basal missed during a suspension is the scheduled rate at that time of day
+    describe('suspension against a basal schedule with several rates', function() {
+        var basalprofile = [
+            { i: 0, start: '00:00:00', rate: 1, minutes: 0 },
+            { i: 1, start: '12:00:00', rate: 2, minutes: 720 },
+            { i: 2, start: '23:00:00', rate: 3, minutes: 1380 }
+        ];
+        var at = function (day, hours, minutes) { return new Date(2026, 2, day, hours, minutes, 0).toISOString(); };
+        var run = function (history, dia) {
+            return iob({
+                clock: at(10, 6, 0),
+                history: history,
+                profile: { dia: dia || 5, current_basal: 1, suspend_zeros_iob: true, max_daily_basal: 3, basalprofile: basalprofile }
+            })[0];
+        };
+        var zeroTemp = function (timestamp, minutes) {
+            return [
+                { _type: 'TempBasalDuration', 'duration (min)': minutes, timestamp: timestamp },
+                { _type: 'TempBasal', rate: 0, timestamp: timestamp }
+            ];
+        };
+
+        it('should count a suspension like a zero temp of the same span', function() {
+            var suspended = run([
+                { _type: 'PumpResume', timestamp: at(10, 5, 30) },
+                { _type: 'PumpSuspend', timestamp: at(10, 5, 15) }
+            ]);
+            var zeroTemped = run(zeroTemp(at(10, 5, 15), 15));
+
+            zeroTemped.basaliob.should.be.below(0);
+            suspended.basaliob.should.equal(zeroTemped.basaliob);
+            suspended.iob.should.equal(zeroTemped.iob);
+        });
+
+        it('should count a suspension from before the history like a zero temp of the same span', function() {
+            // suspended from 8 hours before the clock (22:00 the day before) until the resume;
+            // the insulin action lasts longer than that, so the earliest part still counts
+            var suspended = run([
+                { _type: 'PumpResume', timestamp: at(10, 5, 30) }
+            ], 10);
+            var zeroTemped = run(zeroTemp(at(9, 22, 0), 450), 10);
+
+            zeroTemped.basaliob.should.be.below(0);
+            suspended.basaliob.should.equal(zeroTemped.basaliob);
+            suspended.iob.should.equal(zeroTemped.iob);
+        });
+    });
+
     it('should calculate IOB without counting time pump suspended when pump suspend prior to history start', function() {
 
         var basalprofile = [{
