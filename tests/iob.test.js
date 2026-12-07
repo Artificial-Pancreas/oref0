@@ -1231,6 +1231,45 @@ describe('IOB', function() {
             ticks[6].iobWithZeroTemp.netbasalinsulin.should.equal(-0.5);
         });
 
+        it('should count the time of a repeated suspend once', function() {
+            var once = run([
+                { _type: 'PumpResume', timestamp: at(10, 5, 30) },
+                { _type: 'PumpSuspend', timestamp: at(10, 4, 30) }
+            ]);
+            var repeated = run([
+                { _type: 'PumpResume', timestamp: at(10, 5, 30) },
+                { _type: 'PumpSuspend', timestamp: at(10, 5, 0) },
+                { _type: 'PumpSuspend', timestamp: at(10, 4, 45) },
+                // the same instant twice
+                { _type: 'PumpSuspend', timestamp: at(10, 4, 45) },
+                { _type: 'PumpSuspend', timestamp: at(10, 4, 30) }
+            ]);
+
+            once.basaliob.should.be.below(0);
+            repeated.basaliob.should.equal(once.basaliob);
+            repeated.netbasalinsulin.should.equal(once.netbasalinsulin);
+        });
+
+        it('should count a suspend repeated at the same instant once, with a temp basal across it', function() {
+            var temp = [
+                { _type: 'TempBasalDuration', 'duration (min)': 45, timestamp: at(10, 4, 20) },
+                { _type: 'TempBasal', rate: 2, timestamp: at(10, 4, 20) }
+            ];
+            var once = run([
+                { _type: 'PumpResume', timestamp: at(10, 5, 30) },
+                { _type: 'PumpSuspend', timestamp: at(10, 4, 30) }
+            ].concat(temp));
+            var repeated = run([
+                { _type: 'PumpResume', timestamp: at(10, 5, 30) },
+                { _type: 'PumpSuspend', timestamp: at(10, 4, 45) },
+                { _type: 'PumpSuspend', timestamp: at(10, 4, 45) },
+                { _type: 'PumpSuspend', timestamp: at(10, 4, 30) }
+            ].concat(temp));
+
+            repeated.basaliob.should.equal(once.basaliob);
+            repeated.netbasalinsulin.should.equal(once.netbasalinsulin);
+        });
+
         it('should count a suspension from before the history like a zero temp of the same span', function() {
             // suspended from 8 hours before the clock (22:00 the day before) until the resume;
             // the insulin action lasts longer than that, so the earliest part still counts
