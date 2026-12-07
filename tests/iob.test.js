@@ -1220,6 +1220,68 @@ describe('IOB', function() {
         });
     });
 
+    describe('temp basal pieces and suspensions at the edges', function() {
+        var at = function (day, hours, minutes, seconds) { return new Date(2026, 2, day, hours, minutes, seconds || 0).toISOString(); };
+        var run = function (clock, basalprofile, history) {
+            return iob({
+                clock: clock,
+                history: history,
+                profile: { dia: 10, current_basal: 1, suspend_zeros_iob: true, max_daily_basal: 5, basalprofile: basalprofile }
+            })[0];
+        };
+        var flat = [{ i: 0, start: '00:00:00', rate: 1, minutes: 0 }];
+
+        it('should use the scheduled rate at the resume for a temp basal moved to it', function() {
+            // suspended before the history starts, until 23:00:10; the zero temp runs to 23:00:30
+            var basalprofile = [
+                { i: 0, start: '00:00:00', rate: 1, minutes: 0 },
+                { i: 1, start: '23:00:00', rate: 5, minutes: 1380 }
+            ];
+            var resume = { _type: 'PumpResume', timestamp: at(9, 23, 0, 10) };
+            var without = run(at(10, 6, 0), basalprofile, [resume]);
+            var withTemp = run(at(10, 6, 0), basalprofile, [
+                resume,
+                { _type: 'TempBasalDuration', 'duration (min)': 20, timestamp: at(9, 22, 40, 30) },
+                { _type: 'TempBasal', rate: 0, timestamp: at(9, 22, 40, 30) }
+            ]);
+            // 20 seconds at 5 U/h less is one 0.05 U step; at the 1 U/h of 22:40 it would be none
+            (Math.round((withTemp.netbasalinsulin - without.netbasalinsulin) * 1000) / 1000).should.equal(-0.05);
+        });
+
+        it('should cut a temp basal at every schedule boundary inside it', function() {
+            var basalprofile = [
+                { i: 0, start: '00:00:00', rate: 1, minutes: 0 },
+                { i: 1, start: '10:00:00', rate: 1, minutes: 600 },
+                { i: 2, start: '10:10:00', rate: 3, minutes: 610 }
+            ];
+            var now = run(at(10, 10, 30), basalprofile, [
+                { _type: 'TempBasalDuration', 'duration (min)': 31, timestamp: at(10, 9, 45) },
+                { _type: 'TempBasal', rate: 1, timestamp: at(10, 9, 45) }
+            ]);
+            // 1 U/h is the schedule until 10:10, then 2 U/h under it for 6 minutes
+            now.netbasalinsulin.should.equal(-0.2);
+        });
+
+        it('should take a suspend and a resume at the same instant as no suspension', function() {
+            var same = run(at(10, 6, 0), flat, [
+                { _type: 'PumpResume', timestamp: at(10, 5, 0) },
+                { _type: 'PumpSuspend', timestamp: at(10, 5, 0) }
+            ]);
+            same.netbasalinsulin.should.equal(0);
+            same.basaliob.should.equal(0);
+
+            var suspension = [
+                { _type: 'PumpResume', timestamp: at(10, 5, 0) },
+                { _type: 'PumpSuspend', timestamp: at(10, 4, 30) }
+            ];
+            var once = run(at(10, 6, 0), flat, suspension);
+            var again = run(at(10, 6, 0), flat, [{ _type: 'PumpSuspend', timestamp: at(10, 5, 0) }].concat(suspension));
+            once.netbasalinsulin.should.equal(-0.5);
+            again.netbasalinsulin.should.equal(once.netbasalinsulin);
+            again.basaliob.should.equal(once.basaliob);
+        });
+    });
+
     // the basal missed during a suspension is the scheduled rate at that time of day
     describe('suspension against a basal schedule with several rates', function() {
         var basalprofile = [
