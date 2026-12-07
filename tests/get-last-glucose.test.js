@@ -35,9 +35,27 @@ describe('getLastGlucose', function ( ) {
       glucose_status.short_avgdelta.should.equal(4.44);
       glucose_status.long_avgdelta.should.equal(2.86);
     });
-    it('should fall back to dateString property', function () {
-      var glucose_status = getLastGlucose([{dateString: "2019-12-04T08:54:19.288-0800", sgv: 100}, {date: 1467942544500, sgv: 95}, {date: 1467942244000, sgv: 85}, {date: 1467941944000, sgv: 70}]);
-      glucose_status.date.should.equal(1575478459288);
+    it('should take the time from date only, never from dateString', function () {
+      // the dateString says 5 minutes earlier than date: the deltas follow date
+      var glucose_status = getLastGlucose([{date: 1467942845000, dateString: "2016-07-08T01:49:05.000Z", sgv: 100}, {date: 1467942545000, dateString: "2016-07-08T01:44:05.000Z", sgv: 95}, {date: 1467942245000, dateString: "2016-07-08T01:39:05.000Z", sgv: 85}]);
+      glucose_status.date.should.equal(1467942845000);
+      glucose_status.delta.should.equal(5);
+      glucose_status.short_avgdelta.should.equal(6.25);
+    });
+    it('should ignore a reading without date', function () {
+      var glucose_status = getLastGlucose([{date: 1467942845000, sgv: 100}, {dateString: "2016-07-08T01:49:05.000Z", sgv: 95}, {date: 1467942245000, sgv: 85}, {date: 1467941945000, sgv: 70}]);
+      glucose_status.date.should.equal(1467942845000);
+      // only the readings 10 and 15 minutes ago count: (15/10*5 + 30/15*5) / 2, and none is in the last-delta window
+      glucose_status.short_avgdelta.should.equal(8.75);
+      glucose_status.delta.should.equal(8.75);
+    });
+    it('should give no deltas when the newest reading has no date', function () {
+      var glucose_status = getLastGlucose([{dateString: "2016-07-08T01:54:05.000Z", sgv: 100}, {date: 1467942545000, sgv: 95}, {date: 1467942245000, sgv: 85}]);
+      (typeof glucose_status.date).should.equal('undefined');
+      glucose_status.glucose.should.equal(100);
+      glucose_status.delta.should.equal(0);
+      glucose_status.short_avgdelta.should.equal(0);
+      glucose_status.long_avgdelta.should.equal(0);
     });
     it('should skip meter BG', function () {
       var glucose_status = getLastGlucose([{date: 1467942845000, glucose: null, mbg: 100}, {date: 1467942544500, sgv: 95}, {date: 1467942244000, sgv: 85}, {date: 1467941944000, sgv: 70}]);
