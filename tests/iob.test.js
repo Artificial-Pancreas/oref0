@@ -1220,6 +1220,17 @@ describe('IOB', function() {
             suspended.iob.should.equal(zeroTemped.iob);
         });
 
+        it('should use the scheduled rate at its own time for the zero temp ahead', function() {
+            // 06:00, 1 U/h scheduled: half an hour of zero temp is 0.5 U of basal not given
+            var ticks = iob({
+                clock: at(10, 6, 0),
+                history: [],
+                profile: { dia: 5, current_basal: 1, suspend_zeros_iob: true, max_daily_basal: 3, basalprofile: basalprofile }
+            });
+
+            ticks[6].iobWithZeroTemp.netbasalinsulin.should.equal(-0.5);
+        });
+
         it('should count a suspension from before the history like a zero temp of the same span', function() {
             // suspended from 8 hours before the clock (22:00 the day before) until the resume;
             // the insulin action lasts longer than that, so the earliest part still counts
