@@ -1186,6 +1186,40 @@ describe('IOB', function() {
         iobNowWithSuspend.iob.should.equal(iobNowWithoutSuspend.iob);
     });
 
+    describe('basal and bolus parts', function() {
+        var at = function (hours, minutes) { return new Date(2026, 2, 10, hours, minutes, 0).toISOString(); };
+        var run = function (history) {
+            return iob({
+                clock: at(6, 0),
+                history: history,
+                profile: { dia: 5, current_basal: 1, max_daily_basal: 1, basalprofile: [{ i: 0, start: '00:00:00', rate: 1, minutes: 0 }] }
+            })[0];
+        };
+
+        it('should count a bolus as a bolus whatever its size', function() {
+            var now = run([
+                { _type: 'Bolus', amount: 0.05, timestamp: at(5, 50) },
+                { _type: 'Bolus', amount: 0.05, timestamp: at(5, 40) }
+            ]);
+            now.bolusinsulin.should.equal(0.1);
+            now.bolusiob.should.be.above(0.09);
+            now.bolusiob.should.equal(now.iob);
+            now.netbasalinsulin.should.equal(0);
+            now.basaliob.should.equal(0);
+        });
+
+        it('should count a temp basal as basal', function() {
+            var now = run([
+                { _type: 'TempBasalDuration', 'duration (min)': 30, timestamp: at(5, 20) },
+                { _type: 'TempBasal', rate: 3, timestamp: at(5, 20) }
+            ]);
+            now.netbasalinsulin.should.equal(1);
+            now.basaliob.should.equal(now.iob);
+            now.bolusinsulin.should.equal(0);
+            now.bolusiob.should.equal(0);
+        });
+    });
+
     // the basal missed during a suspension is the scheduled rate at that time of day
     describe('suspension against a basal schedule with several rates', function() {
         var basalprofile = [
