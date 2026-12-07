@@ -1250,6 +1250,36 @@ describe('IOB', function() {
             repeated.netbasalinsulin.should.equal(once.netbasalinsulin);
         });
 
+        it('should report the last temp as recorded, whatever suspensions did to it', function() {
+            var temp = [
+                { _type: 'TempBasalDuration', 'duration (min)': 20, timestamp: at(10, 5, 10) },
+                { _type: 'TempBasal', rate: 2, timestamp: at(10, 5, 10) }
+            ];
+            var recorded = run(temp).lastTemp;
+            recorded.date.should.equal(new Date(at(10, 5, 10)).getTime());
+            recorded.duration.should.equal(20);
+            recorded.rate.should.equal(2);
+
+            [
+                // suspended and resumed inside the temp
+                [{ _type: 'PumpResume', timestamp: at(10, 5, 25) }, { _type: 'PumpSuspend', timestamp: at(10, 5, 20) }],
+                // the temp starts during a suspension and outlasts it
+                [{ _type: 'PumpResume', timestamp: at(10, 5, 15) }, { _type: 'PumpSuspend', timestamp: at(10, 5, 0) }],
+                // the temp lies inside a suspension
+                [{ _type: 'PumpResume', timestamp: at(10, 5, 58) }, { _type: 'PumpSuspend', timestamp: at(10, 5, 0) }],
+                // the temp starts during a suspension that is still open
+                [{ _type: 'PumpSuspend', timestamp: at(10, 5, 0) }]
+            ].forEach(function (suspension) {
+                // pump history is newest first
+                var history = suspension.concat(temp).sort(function (a, b) { return a.timestamp < b.timestamp ? 1 : a.timestamp > b.timestamp ? -1 : 0; });
+                var lastTemp = run(history).lastTemp;
+                lastTemp.date.should.equal(recorded.date);
+                lastTemp.timestamp.should.equal(recorded.timestamp);
+                lastTemp.duration.should.equal(20);
+                lastTemp.rate.should.equal(2);
+            });
+        });
+
         it('should count a suspend repeated at the same instant once, with a temp basal across it', function() {
             var temp = [
                 { _type: 'TempBasalDuration', 'duration (min)': 45, timestamp: at(10, 4, 20) },
