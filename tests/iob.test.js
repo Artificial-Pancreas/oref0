@@ -1323,6 +1323,79 @@ describe('IOB', function() {
         });
     });
 
+    describe('pump history records', function() {
+        var at = function (minutes) { return new Date(new Date(2026, 2, 10, 12, 0, 0).getTime() + minutes * 60000).toISOString(); };
+        var run = function (history, profile) {
+            return iob({
+                clock: at(0),
+                history: history,
+                profile: Object.assign({ dia: 6, current_basal: 1, max_daily_basal: 1, basalprofile: [{ i: 0, start: '00:00:00', rate: 1, minutes: 0 }] }, profile)
+            });
+        };
+        var temp = function (minutes, rate, duration) {
+            return [
+                { _type: 'TempBasalDuration', 'duration (min)': duration, timestamp: at(minutes) },
+                { _type: 'TempBasal', rate: rate, timestamp: at(minutes) }
+            ];
+        };
+
+        it('should count no insulin for a temp basal without a duration record', function() {
+            var recorded = run(temp(-10, 2, 5))[0];
+            var withStray = run(temp(-10, 2, 5).concat([{ _type: 'TempBasal', rate: 4, timestamp: at(-40) }]))[0];
+            recorded.netbasalinsulin.should.equal(0.1);
+            withStray.netbasalinsulin.should.equal(0.1);
+            withStray.basaliob.should.equal(recorded.basaliob);
+        });
+
+        it('should count a repeated record once', function() {
+            var bolus = { _type: 'Bolus', id: 'a', amount: 1, timestamp: at(-20) };
+            run([bolus, bolus])[0].bolusinsulin.should.equal(1);
+            // without an id: the same type, time and amount
+            run([{ _type: 'Bolus', amount: 1, timestamp: at(-20) }, { _type: 'Bolus', amount: 1, timestamp: at(-20) }])[0].bolusinsulin.should.equal(1);
+            // two records of the same second are two boluses
+            run([bolus, { _type: 'Bolus', id: 'b', amount: 1, timestamp: at(-20) }])[0].bolusinsulin.should.equal(2);
+        });
+
+        it('should read every record, in whatever order they come', function() {
+            var now = run([
+                { _type: 'PumpAlarm', timestamp: at(-50) },
+                { _type: 'Bolus', amount: 1, timestamp: at(-40) },
+                { _type: 'Bolus', amount: 3, timestamp: at(-60) }
+            ])[0];
+            now.bolusinsulin.should.equal(4);
+            now.lastBolusTime.should.equal(new Date(at(-40)).getTime());
+        });
+
+        it('should leave out records after now, suspends and resumes too', function() {
+            var none = run([], { suspend_zeros_iob: true });
+            var ahead = run([
+                { _type: 'PumpSuspend', timestamp: at(5) },
+                { _type: 'Bolus', amount: 1, timestamp: at(3) }
+            ], { suspend_zeros_iob: true });
+            JSON.stringify(ahead).should.equal(JSON.stringify(none));
+        });
+
+        it('should keep the zero temp ahead while the pump is suspended', function() {
+            var entries = run([{ _type: 'PumpSuspend', timestamp: at(-8) }], { suspend_zeros_iob: true });
+            // an hour on, an hour of zero temp is missing on top of the 8 minutes suspended
+            entries[12].iobWithZeroTemp.netbasalinsulin.should.be.below(entries[12].netbasalinsulin - 0.9);
+        });
+
+        it('should not take a negative duration for the last temp', function() {
+            run(temp(-10, 2, -5))[0].lastTemp.date.should.equal(0);
+        });
+
+        it('should scale by autosens_max, as determine-basal does, for a half-basal exercise target of 100 or less', function() {
+            var exercise = { exercise_mode: true, temptargetSet: true, min_bg: 120, max_bg: 120, autosens_max: 1.2 };
+            // 2 U/h for 30 minutes against 1.2 U/h
+            [80, 100, 50].forEach(function (halfBasalTarget) {
+                run(temp(-40, 2, 30), Object.assign({ half_basal_exercise_target: halfBasalTarget }, exercise))[0].netbasalinsulin.should.equal(0.4);
+            });
+            // above 100 the ratio is its own: 60 / 80 = 0.75
+            run(temp(-40, 2, 30), Object.assign({ half_basal_exercise_target: 160 }, exercise))[0].netbasalinsulin.should.equal(0.65);
+        });
+    });
+
     // the basal missed during a suspension is the scheduled rate at that time of day
     describe('suspension against a basal schedule with several rates', function() {
         var basalprofile = [
