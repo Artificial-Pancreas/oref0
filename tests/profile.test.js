@@ -170,6 +170,15 @@ describe('Profile for a passed time', function ( ) {
         });
     });
 
+    it('should error with a basal rate under the minimum, whether it is in effect or not', function () {
+        times.forEach(function (expected) {
+            var result = logs();
+            var basals = [{i: 0, minutes: 0, rate: 1}, {i: 1, minutes: 480, rate: 0}, {i: 2, minutes: 960, rate: 3}];
+            require('../lib/profile')(result, inputsWith({basals: basals}), undefined, expected.time).should.equal(-1);
+            result.err.should.equal('bad basal schedule: a rate is below the minimum of 0.01 U/h');
+        });
+    });
+
     it('should accept the passed time as an ISO string', function () {
         times.forEach(function (expected) {
             var profile = require('../lib/profile')(logs(), inputsWith(), undefined, expected.time.toISOString());

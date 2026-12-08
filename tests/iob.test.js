@@ -4,6 +4,7 @@ require('should');
 
 var moment = require('moment');
 var iob = require('../lib/iob');
+var find_insulin = require('../lib/iob/history');
 
 describe('IOB', function() {
 
@@ -1217,6 +1218,46 @@ describe('IOB', function() {
             now.basaliob.should.equal(now.iob);
             now.bolusinsulin.should.equal(0);
             now.bolusiob.should.equal(0);
+        });
+    });
+
+    describe('basal schedule with a rate under the minimum', function() {
+        var at = function (hours, minutes) { return new Date(2026, 2, 10, hours, minutes, 0).toISOString(); };
+        var inputs = function (rates, history) {
+            return {
+                clock: at(10, 0),
+                history: history,
+                profile: {
+                    dia: 6, current_basal: 0.5, max_daily_basal: 0.5,
+                    basalprofile: rates.map(function (rate, i) { return { i: i, start: '', rate: rate, minutes: i * 120 }; })
+                }
+            };
+        };
+        var temp = [
+            { _type: 'TempBasalDuration', 'duration (min)': 30, timestamp: at(9, 20) },
+            { _type: 'TempBasal', rate: 3, timestamp: at(9, 20) }
+        ];
+
+        it('should throw for a schedule with a 0 U/h entry, wherever the entry is', function() {
+            [[0.5, 0, 0.5], [0, 0.5, 0.5], [0.5, 0.5, 0], [0.5, 0.009, 0.5], [0.5, undefined, 0.5]].forEach(function (rates) {
+                (function () { iob(inputs(rates, temp)); }).should.throw(/bad basal schedule: a rate is below the minimum of 0\.01 U\/h/);
+            });
+        });
+
+        it('should throw for such a schedule without any temp basal in the history', function() {
+            (function () { iob(inputs([0.5, 0, 0.5], [])); }).should.throw(/bad basal schedule/);
+            (function () { find_insulin(inputs([0.5, 0, 0.5], [])); }).should.throw(/bad basal schedule/);
+        });
+
+        it('should count the temp basal against a schedule with every rate at the minimum or above', function() {
+            var now = iob(inputs([0.5, 0.01, 0.5], temp))[0];
+            now.netbasalinsulin.should.equal(1.25);
+            now.basaliob.should.be.above(1);
+        });
+
+        it('should use current_basal when the schedule is empty', function() {
+            var now = iob(inputs([], temp))[0];
+            now.netbasalinsulin.should.equal(1.25);
         });
     });
 
