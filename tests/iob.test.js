@@ -4,6 +4,7 @@ require('should');
 
 var moment = require('moment');
 var iob = require('../lib/iob');
+var find_insulin = require('../lib/iob/history');
 
 describe('IOB', function() {
 
@@ -1184,6 +1185,343 @@ describe('IOB', function() {
         var iobNowWithSuspend = iob(iobInputs)[0];
 
         iobNowWithSuspend.iob.should.equal(iobNowWithoutSuspend.iob);
+    });
+
+    describe('basal and bolus parts', function() {
+        var at = function (hours, minutes) { return new Date(2026, 2, 10, hours, minutes, 0).toISOString(); };
+        var run = function (history) {
+            return iob({
+                clock: at(6, 0),
+                history: history,
+                profile: { dia: 5, current_basal: 1, max_daily_basal: 1, basalprofile: [{ i: 0, start: '00:00:00', rate: 1, minutes: 0 }] }
+            })[0];
+        };
+
+        it('should count a bolus as a bolus whatever its size', function() {
+            var now = run([
+                { _type: 'Bolus', amount: 0.05, timestamp: at(5, 50) },
+                { _type: 'Bolus', amount: 0.05, timestamp: at(5, 40) }
+            ]);
+            now.bolusinsulin.should.equal(0.1);
+            now.bolusiob.should.be.above(0.09);
+            now.bolusiob.should.equal(now.iob);
+            now.netbasalinsulin.should.equal(0);
+            now.basaliob.should.equal(0);
+        });
+
+        it('should count a temp basal as basal', function() {
+            var now = run([
+                { _type: 'TempBasalDuration', 'duration (min)': 30, timestamp: at(5, 20) },
+                { _type: 'TempBasal', rate: 3, timestamp: at(5, 20) }
+            ]);
+            now.netbasalinsulin.should.equal(1);
+            now.basaliob.should.equal(now.iob);
+            now.bolusinsulin.should.equal(0);
+            now.bolusiob.should.equal(0);
+        });
+    });
+
+    describe('basal schedule with a rate under the minimum', function() {
+        var at = function (hours, minutes) { return new Date(2026, 2, 10, hours, minutes, 0).toISOString(); };
+        var inputs = function (rates, history) {
+            return {
+                clock: at(10, 0),
+                history: history,
+                profile: {
+                    dia: 6, current_basal: 0.5, max_daily_basal: 0.5,
+                    basalprofile: rates.map(function (rate, i) { return { i: i, start: '', rate: rate, minutes: i * 120 }; })
+                }
+            };
+        };
+        var temp = [
+            { _type: 'TempBasalDuration', 'duration (min)': 30, timestamp: at(9, 20) },
+            { _type: 'TempBasal', rate: 3, timestamp: at(9, 20) }
+        ];
+
+        it('should throw for a schedule with a 0 U/h entry, wherever the entry is', function() {
+            [[0.5, 0, 0.5], [0, 0.5, 0.5], [0.5, 0.5, 0], [0.5, 0.009, 0.5], [0.5, undefined, 0.5]].forEach(function (rates) {
+                (function () { iob(inputs(rates, temp)); }).should.throw(/bad basal schedule: a rate is below the minimum of 0\.01 U\/h/);
+            });
+        });
+
+        it('should throw for such a schedule without any temp basal in the history', function() {
+            (function () { iob(inputs([0.5, 0, 0.5], [])); }).should.throw(/bad basal schedule/);
+            (function () { find_insulin(inputs([0.5, 0, 0.5], [])); }).should.throw(/bad basal schedule/);
+        });
+
+        it('should count the temp basal against a schedule with every rate at the minimum or above', function() {
+            var now = iob(inputs([0.5, 0.01, 0.5], temp))[0];
+            now.netbasalinsulin.should.equal(1.25);
+            now.basaliob.should.be.above(1);
+        });
+
+        it('should use current_basal when the schedule is empty', function() {
+            var now = iob(inputs([], temp))[0];
+            now.netbasalinsulin.should.equal(1.25);
+        });
+    });
+
+    describe('temp basal pieces and suspensions at the edges', function() {
+        var at = function (day, hours, minutes, seconds) { return new Date(2026, 2, day, hours, minutes, seconds || 0).toISOString(); };
+        var run = function (clock, basalprofile, history) {
+            return iob({
+                clock: clock,
+                history: history,
+                profile: { dia: 10, current_basal: 1, suspend_zeros_iob: true, max_daily_basal: 5, basalprofile: basalprofile }
+            })[0];
+        };
+        var flat = [{ i: 0, start: '00:00:00', rate: 1, minutes: 0 }];
+
+        it('should use the scheduled rate at the resume for a temp basal moved to it', function() {
+            // suspended before the history starts, until 23:00:10; the zero temp runs to 23:00:30
+            var basalprofile = [
+                { i: 0, start: '00:00:00', rate: 1, minutes: 0 },
+                { i: 1, start: '23:00:00', rate: 5, minutes: 1380 }
+            ];
+            var resume = { _type: 'PumpResume', timestamp: at(9, 23, 0, 10) };
+            var without = run(at(10, 6, 0), basalprofile, [resume]);
+            var withTemp = run(at(10, 6, 0), basalprofile, [
+                resume,
+                { _type: 'TempBasalDuration', 'duration (min)': 20, timestamp: at(9, 22, 40, 30) },
+                { _type: 'TempBasal', rate: 0, timestamp: at(9, 22, 40, 30) }
+            ]);
+            // 20 seconds at 5 U/h less is one 0.05 U step; at the 1 U/h of 22:40 it would be none
+            (Math.round((withTemp.netbasalinsulin - without.netbasalinsulin) * 1000) / 1000).should.equal(-0.05);
+        });
+
+        it('should cut a temp basal at every schedule boundary inside it', function() {
+            var basalprofile = [
+                { i: 0, start: '00:00:00', rate: 1, minutes: 0 },
+                { i: 1, start: '10:00:00', rate: 1, minutes: 600 },
+                { i: 2, start: '10:10:00', rate: 3, minutes: 610 }
+            ];
+            var now = run(at(10, 10, 30), basalprofile, [
+                { _type: 'TempBasalDuration', 'duration (min)': 31, timestamp: at(10, 9, 45) },
+                { _type: 'TempBasal', rate: 1, timestamp: at(10, 9, 45) }
+            ]);
+            // 1 U/h is the schedule until 10:10, then 2 U/h under it for 6 minutes
+            now.netbasalinsulin.should.equal(-0.2);
+        });
+
+        it('should take a suspend and a resume at the same instant as no suspension', function() {
+            var same = run(at(10, 6, 0), flat, [
+                { _type: 'PumpResume', timestamp: at(10, 5, 0) },
+                { _type: 'PumpSuspend', timestamp: at(10, 5, 0) }
+            ]);
+            same.netbasalinsulin.should.equal(0);
+            same.basaliob.should.equal(0);
+
+            var suspension = [
+                { _type: 'PumpResume', timestamp: at(10, 5, 0) },
+                { _type: 'PumpSuspend', timestamp: at(10, 4, 30) }
+            ];
+            var once = run(at(10, 6, 0), flat, suspension);
+            var again = run(at(10, 6, 0), flat, [{ _type: 'PumpSuspend', timestamp: at(10, 5, 0) }].concat(suspension));
+            once.netbasalinsulin.should.equal(-0.5);
+            again.netbasalinsulin.should.equal(once.netbasalinsulin);
+            again.basaliob.should.equal(once.basaliob);
+        });
+    });
+
+    describe('pump history records', function() {
+        var at = function (minutes) { return new Date(new Date(2026, 2, 10, 12, 0, 0).getTime() + minutes * 60000).toISOString(); };
+        var run = function (history, profile) {
+            return iob({
+                clock: at(0),
+                history: history,
+                profile: Object.assign({ dia: 6, current_basal: 1, max_daily_basal: 1, basalprofile: [{ i: 0, start: '00:00:00', rate: 1, minutes: 0 }] }, profile)
+            });
+        };
+        var temp = function (minutes, rate, duration) {
+            return [
+                { _type: 'TempBasalDuration', 'duration (min)': duration, timestamp: at(minutes) },
+                { _type: 'TempBasal', rate: rate, timestamp: at(minutes) }
+            ];
+        };
+
+        it('should count no insulin for a temp basal without a duration record', function() {
+            var recorded = run(temp(-10, 2, 5))[0];
+            var withStray = run(temp(-10, 2, 5).concat([{ _type: 'TempBasal', rate: 4, timestamp: at(-40) }]))[0];
+            recorded.netbasalinsulin.should.equal(0.1);
+            withStray.netbasalinsulin.should.equal(0.1);
+            withStray.basaliob.should.equal(recorded.basaliob);
+        });
+
+        it('should count a repeated record once', function() {
+            var bolus = { _type: 'Bolus', id: 'a', amount: 1, timestamp: at(-20) };
+            run([bolus, bolus])[0].bolusinsulin.should.equal(1);
+            // without an id: the same type, time and amount
+            run([{ _type: 'Bolus', amount: 1, timestamp: at(-20) }, { _type: 'Bolus', amount: 1, timestamp: at(-20) }])[0].bolusinsulin.should.equal(1);
+            // two records of the same second are two boluses
+            run([bolus, { _type: 'Bolus', id: 'b', amount: 1, timestamp: at(-20) }])[0].bolusinsulin.should.equal(2);
+        });
+
+        it('should read every record, in whatever order they come', function() {
+            var now = run([
+                { _type: 'PumpAlarm', timestamp: at(-50) },
+                { _type: 'Bolus', amount: 1, timestamp: at(-40) },
+                { _type: 'Bolus', amount: 3, timestamp: at(-60) }
+            ])[0];
+            now.bolusinsulin.should.equal(4);
+            now.lastBolusTime.should.equal(new Date(at(-40)).getTime());
+        });
+
+        it('should leave out records after now, suspends and resumes too', function() {
+            var none = run([], { suspend_zeros_iob: true });
+            var ahead = run([
+                { _type: 'PumpSuspend', timestamp: at(5) },
+                { _type: 'Bolus', amount: 1, timestamp: at(3) }
+            ], { suspend_zeros_iob: true });
+            JSON.stringify(ahead).should.equal(JSON.stringify(none));
+        });
+
+        it('should keep the zero temp ahead while the pump is suspended', function() {
+            var entries = run([{ _type: 'PumpSuspend', timestamp: at(-8) }], { suspend_zeros_iob: true });
+            // an hour on, an hour of zero temp is missing on top of the 8 minutes suspended
+            entries[12].iobWithZeroTemp.netbasalinsulin.should.be.below(entries[12].netbasalinsulin - 0.9);
+        });
+
+        it('should not take a negative duration for the last temp', function() {
+            run(temp(-10, 2, -5))[0].lastTemp.date.should.equal(0);
+        });
+
+        it('should scale by autosens_max, as determine-basal does, for a half-basal exercise target of 100 or less', function() {
+            var exercise = { exercise_mode: true, temptargetSet: true, min_bg: 120, max_bg: 120, autosens_max: 1.2 };
+            // 2 U/h for 30 minutes against 1.2 U/h
+            [80, 100, 50].forEach(function (halfBasalTarget) {
+                run(temp(-40, 2, 30), Object.assign({ half_basal_exercise_target: halfBasalTarget }, exercise))[0].netbasalinsulin.should.equal(0.4);
+            });
+            // above 100 the ratio is its own: 60 / 80 = 0.75
+            run(temp(-40, 2, 30), Object.assign({ half_basal_exercise_target: 160 }, exercise))[0].netbasalinsulin.should.equal(0.65);
+        });
+    });
+
+    // the basal missed during a suspension is the scheduled rate at that time of day
+    describe('suspension against a basal schedule with several rates', function() {
+        var basalprofile = [
+            { i: 0, start: '00:00:00', rate: 1, minutes: 0 },
+            { i: 1, start: '12:00:00', rate: 2, minutes: 720 },
+            { i: 2, start: '23:00:00', rate: 3, minutes: 1380 }
+        ];
+        var at = function (day, hours, minutes) { return new Date(2026, 2, day, hours, minutes, 0).toISOString(); };
+        var run = function (history, dia) {
+            return iob({
+                clock: at(10, 6, 0),
+                history: history,
+                profile: { dia: dia || 5, current_basal: 1, suspend_zeros_iob: true, max_daily_basal: 3, basalprofile: basalprofile }
+            })[0];
+        };
+        var zeroTemp = function (timestamp, minutes) {
+            return [
+                { _type: 'TempBasalDuration', 'duration (min)': minutes, timestamp: timestamp },
+                { _type: 'TempBasal', rate: 0, timestamp: timestamp }
+            ];
+        };
+
+        it('should count a suspension like a zero temp of the same span', function() {
+            var suspended = run([
+                { _type: 'PumpResume', timestamp: at(10, 5, 30) },
+                { _type: 'PumpSuspend', timestamp: at(10, 5, 15) }
+            ]);
+            var zeroTemped = run(zeroTemp(at(10, 5, 15), 15));
+
+            zeroTemped.basaliob.should.be.below(0);
+            suspended.basaliob.should.equal(zeroTemped.basaliob);
+            suspended.iob.should.equal(zeroTemped.iob);
+        });
+
+        it('should use the scheduled rate at its own time for the zero temp ahead', function() {
+            // 06:00, 1 U/h scheduled: half an hour of zero temp is 0.5 U of basal not given
+            var ticks = iob({
+                clock: at(10, 6, 0),
+                history: [],
+                profile: { dia: 5, current_basal: 1, suspend_zeros_iob: true, max_daily_basal: 3, basalprofile: basalprofile }
+            });
+
+            ticks[6].iobWithZeroTemp.netbasalinsulin.should.equal(-0.5);
+        });
+
+        it('should count the time of a repeated suspend once', function() {
+            var once = run([
+                { _type: 'PumpResume', timestamp: at(10, 5, 30) },
+                { _type: 'PumpSuspend', timestamp: at(10, 4, 30) }
+            ]);
+            var repeated = run([
+                { _type: 'PumpResume', timestamp: at(10, 5, 30) },
+                { _type: 'PumpSuspend', timestamp: at(10, 5, 0) },
+                { _type: 'PumpSuspend', timestamp: at(10, 4, 45) },
+                // the same instant twice
+                { _type: 'PumpSuspend', timestamp: at(10, 4, 45) },
+                { _type: 'PumpSuspend', timestamp: at(10, 4, 30) }
+            ]);
+
+            once.basaliob.should.be.below(0);
+            repeated.basaliob.should.equal(once.basaliob);
+            repeated.netbasalinsulin.should.equal(once.netbasalinsulin);
+        });
+
+        it('should report the last temp as recorded, whatever suspensions did to it', function() {
+            var temp = [
+                { _type: 'TempBasalDuration', 'duration (min)': 20, timestamp: at(10, 5, 10) },
+                { _type: 'TempBasal', rate: 2, timestamp: at(10, 5, 10) }
+            ];
+            var recorded = run(temp).lastTemp;
+            recorded.date.should.equal(new Date(at(10, 5, 10)).getTime());
+            recorded.duration.should.equal(20);
+            recorded.rate.should.equal(2);
+
+            [
+                // suspended and resumed inside the temp
+                [{ _type: 'PumpResume', timestamp: at(10, 5, 25) }, { _type: 'PumpSuspend', timestamp: at(10, 5, 20) }],
+                // the temp starts during a suspension and outlasts it
+                [{ _type: 'PumpResume', timestamp: at(10, 5, 15) }, { _type: 'PumpSuspend', timestamp: at(10, 5, 0) }],
+                // the temp lies inside a suspension
+                [{ _type: 'PumpResume', timestamp: at(10, 5, 58) }, { _type: 'PumpSuspend', timestamp: at(10, 5, 0) }],
+                // the temp starts during a suspension that is still open
+                [{ _type: 'PumpSuspend', timestamp: at(10, 5, 0) }]
+            ].forEach(function (suspension) {
+                // pump history is newest first
+                var history = suspension.concat(temp).sort(function (a, b) { return a.timestamp < b.timestamp ? 1 : a.timestamp > b.timestamp ? -1 : 0; });
+                var lastTemp = run(history).lastTemp;
+                lastTemp.date.should.equal(recorded.date);
+                lastTemp.timestamp.should.equal(recorded.timestamp);
+                lastTemp.duration.should.equal(20);
+                lastTemp.rate.should.equal(2);
+            });
+        });
+
+        it('should count a suspend repeated at the same instant once, with a temp basal across it', function() {
+            var temp = [
+                { _type: 'TempBasalDuration', 'duration (min)': 45, timestamp: at(10, 4, 20) },
+                { _type: 'TempBasal', rate: 2, timestamp: at(10, 4, 20) }
+            ];
+            var once = run([
+                { _type: 'PumpResume', timestamp: at(10, 5, 30) },
+                { _type: 'PumpSuspend', timestamp: at(10, 4, 30) }
+            ].concat(temp));
+            var repeated = run([
+                { _type: 'PumpResume', timestamp: at(10, 5, 30) },
+                { _type: 'PumpSuspend', timestamp: at(10, 4, 45) },
+                { _type: 'PumpSuspend', timestamp: at(10, 4, 45) },
+                { _type: 'PumpSuspend', timestamp: at(10, 4, 30) }
+            ].concat(temp));
+
+            repeated.basaliob.should.equal(once.basaliob);
+            repeated.netbasalinsulin.should.equal(once.netbasalinsulin);
+        });
+
+        it('should count a suspension from before the history like a zero temp of the same span', function() {
+            // suspended from 8 hours before the clock (22:00 the day before) until the resume;
+            // the insulin action lasts longer than that, so the earliest part still counts
+            var suspended = run([
+                { _type: 'PumpResume', timestamp: at(10, 5, 30) }
+            ], 10);
+            var zeroTemped = run(zeroTemp(at(9, 22, 0), 450), 10);
+
+            zeroTemped.basaliob.should.be.below(0);
+            suspended.basaliob.should.equal(zeroTemped.basaliob);
+            suspended.iob.should.equal(zeroTemped.iob);
+        });
     });
 
     it('should calculate IOB without counting time pump suspended when pump suspend prior to history start', function() {
